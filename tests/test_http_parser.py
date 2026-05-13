@@ -2011,6 +2011,40 @@ def test_parse_payload_response_without_body(
     assert payload.is_eof()
 
 
+@pytest.mark.skipif(
+    "HttpResponseParserC" not in dir(aiohttp.http_parser),
+    reason="C parser not available",
+)
+def test_parse_payload_head_response_with_invalid_chunked_body(
+    event_loop: asyncio.AbstractEventLoop,
+) -> None:
+    """C parser must not choke when a HEAD response includes a body.
+
+    Servers sometimes send a body in response to HEAD (violating RFC 9112
+    sec 6.3-2.1).  When response_with_body=False the C parser should
+    tell llhttp to skip the body entirely.  Previously it let llhttp
+    attempt chunked-framing parsing, which exploded on raw gzip bytes.
+
+    Regression test for https://github.com/aio-libs/aiohttp/issues/10322
+    """
+    from aiohttp._http_parser import HttpResponseParser as HttpResponseParserC
+
+    protocol = ResponseHandler(event_loop)
+    parser = HttpResponseParserC(
+        protocol, event_loop, 2**16, response_with_body=False,
+    )
+    protocol._parser = parser
+    # Chunked header followed by raw gzip bytes — invalid as chunk framing.
+    text = (
+        b"HTTP/1.1 200 Ok\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"\x1f\x8b\x08\x00"
+    )
+    messages = parser.feed_data(text)[0]
+    assert len(messages) == 1
+    msg, payload = messages[0]
+    assert payload.is_eof()
+
+
 def test_parse_length_payload(response: HttpResponseParser) -> None:
     text = b"HTTP/1.1 200 Ok\r\ncontent-length: 4\r\n\r\n"
     msg, payload = response.feed_data(text)[0][0]
