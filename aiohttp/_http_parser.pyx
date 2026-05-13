@@ -502,11 +502,14 @@ cdef class HttpParser:
                 upgrade, chunked)
 
         if (
-            ULLONG_MAX > self._cparser.content_length > 0 or chunked or
-            self._cparser.method == cparser.HTTP_CONNECT or
-            (self._cparser.status_code >= 199 and
-             self._cparser.content_length == 0 and
-             self._read_until_eof)
+            self._response_with_body
+            and (
+                ULLONG_MAX > self._cparser.content_length > 0 or chunked or
+                self._cparser.method == cparser.HTTP_CONNECT or
+                (self._cparser.status_code >= 199 and
+                 self._cparser.content_length == 0 and
+                 self._read_until_eof)
+            )
         ):
             payload = StreamReader(
                 self.protocol, timer=self._timer, loop=self._loop,
@@ -517,9 +520,6 @@ cdef class HttpParser:
         self._payload = payload
         if encoding is not None and self._auto_decompress:
             self._payload = DeflateBuffer(payload, encoding, max_decompress_size=self._limit)
-
-        if not self._response_with_body:
-            payload = EMPTY_PAYLOAD
 
         self._messages.append((msg, payload))
 
@@ -635,7 +635,18 @@ cdef class HttpParser:
         PyBuffer_Release(&self.py_buf)
 
         if errno not in (cparser.HPE_OK, cparser.HPE_PAUSED, cparser.HPE_PAUSED_UPGRADE):
-            if self._payload_error == 0:
+            if not self._response_with_body and self._messages:
+                # When response_with_body is False (e.g. HEAD request) and
+                # llhttp already delivered a complete message, a non-
+                # compliant server may have appended a body that llhttp now
+                # fails to parse as the next message.  Discard the error and
+                # the leftover bytes — the caller only needs the message.
+                # Re-init the parser so it is clean for the next response.
+                cparser.llhttp_init(
+                    self._cparser,
+                    <cparser.llhttp_type> self._cparser.type,
+                    self._csettings)
+            elif self._payload_error == 0:
                 if self._last_error is not None:
                     ex = self._last_error
                     self._last_error = None
@@ -847,6 +858,12 @@ cdef int cb_on_headers_complete(cparser.llhttp_t* parser) except -1:
     else:
         if pyparser._upgraded or pyparser._cparser.method == cparser.HTTP_CONNECT:
             return 2
+        elif not pyparser._response_with_body:
+            # Tell llhttp the response has no body so it will not try to
+            # parse subsequent bytes as chunked data or a content-length
+            # payload.  This is needed for HEAD requests where a non-
+            # compliant server sends a body anyway (see GH-10322).
+            return 1
         else:
             return 0
 
